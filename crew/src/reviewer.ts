@@ -5,7 +5,13 @@ import {
   type QualityGate
 } from "./sonar.js";
 import { RunLogger } from "./run-state.js";
-import type { CrewConfig, CrewIssue, IssueOutcome } from "./types.js";
+import type {
+  CrewConfig,
+  CrewIssue,
+  IssueCheckpoint,
+  IssueOutcome,
+  IssueProgress
+} from "./types.js";
 
 const GATE_TIMEOUT_MS = 15 * 60 * 1000;
 const GATE_POLL_INTERVAL_MS = 15_000;
@@ -64,7 +70,9 @@ export class Reviewer {
     issue: CrewIssue,
     branch: string,
     commit: string,
-    testsPassed: boolean
+    testsPassed: boolean,
+    progress: IssueProgress | undefined,
+    checkpoint: IssueCheckpoint
   ): Promise<IssueOutcome> {
     const pull = await this.logger.step(
       "reviewer.open-draft-pr",
@@ -81,6 +89,15 @@ export class Reviewer {
           commit
         })
     );
+    if (progress?.stage !== "gate_checked") {
+      await checkpoint({
+        stage: "pr_opened",
+        branch,
+        commit,
+        pullRequestNumber: pull.number,
+        pullRequestUrl: pull.htmlUrl
+      });
+    }
 
     if (pull.state === "closed") {
       return this.rejected(issue, branch, pull, "An existing PR for this issue is closed.");
@@ -95,17 +112,35 @@ export class Reviewer {
     }
 
     let gate: GateResult;
-    try {
-      gate = await this.logger.step(
+    if (progress?.stage === "gate_checked" && progress.qualityGate) {
+      gate = progress.qualityGate;
+      await this.logger.skip(
         "reviewer.wait-quality-gate",
         "reviewer",
         issue.key,
-        () => pollQualityGate(this.config, pull.number)
+        "The quality-gate result was already checkpointed."
       );
-    } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "Quality gate could not be verified.";
-      return this.rejectPull(issue, branch, pull, reason);
+    } else {
+      try {
+        gate = await this.logger.step(
+          "reviewer.wait-quality-gate",
+          "reviewer",
+          issue.key,
+          () => pollQualityGate(this.config, pull.number)
+        );
+      } catch (error) {
+        const reason =
+          error instanceof Error ? error.message : "Quality gate could not be verified.";
+        return this.rejectPull(issue, branch, pull, reason);
+      }
+      await checkpoint({
+        stage: "gate_checked",
+        branch,
+        commit,
+        pullRequestNumber: pull.number,
+        pullRequestUrl: pull.htmlUrl,
+        qualityGate: gate
+      });
     }
 
     if (gate !== "OK") {
@@ -119,17 +154,26 @@ export class Reviewer {
       );
     }
 
-    try {
-      await this.logger.step(
+    if (pull.draft) {
+      try {
+        await this.logger.step(
+          "reviewer.mark-human-review",
+          "reviewer",
+          issue.key,
+          () => this.github.markReadyForHumanReview(pull.number)
+        );
+      } catch (error) {
+        const reason =
+          error instanceof Error ? error.message : "Could not mark the PR for human review.";
+        return this.rejectPull(issue, branch, pull, reason);
+      }
+    } else {
+      await this.logger.skip(
         "reviewer.mark-human-review",
         "reviewer",
         issue.key,
-        () => this.github.markReadyForHumanReview(pull.number)
+        "The existing PR is already ready for human review."
       );
-    } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "Could not mark the PR for human review.";
-      return this.rejectPull(issue, branch, pull, reason);
     }
 
     return {

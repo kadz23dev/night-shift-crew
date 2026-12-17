@@ -1,13 +1,70 @@
 import { createProviderFromModel } from "@future-agi/omega-core";
 import { join } from "node:path";
 import { createCrewApp, handoff } from "./handoffs.js";
-import { fixIssue } from "./fixer.js";
+import { cleanupIssueWorkspace, fixIssue, type FixResult } from "./fixer.js";
 import { GitHubClient } from "./github.js";
-import { RunLogger, RunStateStore } from "./run-state.js";
+import { Reviewer } from "./reviewer.js";
+import { RunLogger, RunStateStore, checkpointIssueProgress, nextResumeStep } from "./run-state.js";
 import { writeMorningReport } from "./reporter.js";
 import { fetchSafeIssues } from "./sonar.js";
-import { Reviewer } from "./reviewer.js";
-import type { CrewConfig, IssueOutcome, RunState } from "./types.js";
+import type {
+  CrewConfig,
+  CrewIssue,
+  IssueCheckpoint,
+  IssueOutcome,
+  IssueProgress,
+  RunState
+} from "./types.js";
+
+type CrewAgent = "scout" | "fixer" | "reviewer" | "reporter";
+
+export interface CycleServices {
+  scout(): Promise<CrewIssue[]>;
+  handoff(from: CrewAgent, to: CrewAgent, context: unknown): Promise<void>;
+  fix(
+    issue: CrewIssue,
+    runDirectory: string,
+    runId: string,
+    progress: IssueProgress | undefined,
+    checkpoint: IssueCheckpoint
+  ): Promise<FixResult>;
+  review(
+    issue: CrewIssue,
+    fixed: FixResult,
+    progress: IssueProgress | undefined,
+    checkpoint: IssueCheckpoint
+  ): Promise<IssueOutcome>;
+}
+
+async function createLiveServices(
+  config: CrewConfig,
+  logger: RunLogger
+): Promise<CycleServices> {
+  const github = new GitHubClient(config);
+  const app = createCrewApp(createProviderFromModel(config.omegaModel));
+  const reviewer = new Reviewer(config, github, logger);
+
+  return {
+    scout: () =>
+      fetchSafeIssues(
+        config.sonarHostUrl,
+        config.sonarToken,
+        config.sonarProjectKey
+      ),
+    handoff: (from, to, context) => handoff(app, from, to, context),
+    fix: (issue, runDirectory, runId, progress, checkpoint) =>
+      fixIssue(config, issue, runDirectory, runId, logger, progress, checkpoint),
+    review: (issue, fixed, progress, checkpoint) =>
+      reviewer.review(
+        issue,
+        fixed.branch,
+        fixed.commit,
+        true,
+        progress,
+        checkpoint
+      )
+  };
+}
 
 async function saveState(
   store: RunStateStore,
@@ -33,25 +90,36 @@ function failureOutcome(
   };
 }
 
-export async function runNightShift(config: CrewConfig): Promise<string> {
+export async function runNightShift(
+  config: CrewConfig,
+  providedServices?: CycleServices
+): Promise<string> {
   const stateStore = new RunStateStore(join(config.root, "runs"));
-  const { directory, state } = await stateStore.openLatestOrCreate();
+  const { directory, state, resumed } = await stateStore.openLatestOrCreate();
   const logger = new RunLogger(directory);
 
   try {
+    if (resumed) {
+      const resume = nextResumeStep(state);
+      const message = `RESUMED from step ${resume.step} of 9${resume.issueKey ? ` for ${resume.issueKey}` : ""}`;
+      process.stdout.write(`${message}\n`);
+      await logger.record({
+        timestamp: new Date().toISOString(),
+        stepId: "cycle.resumed",
+        agent: "crew",
+        issueKey: resume.issueKey,
+        status: "succeeded",
+        durationMs: 0,
+        reason: message
+      });
+    }
+
     await logger.step("cycle.start-or-resume", "crew", null, async () => state.runId);
-    const { app, reviewer } = await logger.step(
+    const services = await logger.step(
       "crew.initialize-agents-and-clients",
       "crew",
       null,
-      async () => {
-        const github = new GitHubClient(config);
-        const omegaApp = createCrewApp(createProviderFromModel(config.omegaModel));
-        return {
-          app: omegaApp,
-          reviewer: new Reviewer(config, github, logger)
-        };
-      }
+      async () => providedServices ?? createLiveServices(config, logger)
     );
 
     if (state.phase === "scouting") {
@@ -59,12 +127,7 @@ export async function runNightShift(config: CrewConfig): Promise<string> {
         "scout.fetch-open-allowlisted-issues",
         "scout",
         null,
-        () =>
-          fetchSafeIssues(
-            config.sonarHostUrl,
-            config.sonarToken,
-            config.sonarProjectKey
-          )
+        () => services.scout()
       );
       state.issues = ranked.slice(0, config.maxFixesPerNight);
       state.phase = state.issues.length > 0 ? "fixing" : "reporting";
@@ -73,13 +136,18 @@ export async function runNightShift(config: CrewConfig): Promise<string> {
         logger,
         directory,
         state,
-        "crew.save-scout-results"
+        "checkpoint.scout-done"
       );
     }
 
     while (state.nextIssueIndex < state.issues.length) {
       const issue = state.issues[state.nextIssueIndex];
-      state.phase = "fixing";
+      const previousProgress = state.progressByIssue[issue.key];
+      state.phase =
+        previousProgress &&
+        ["pushed", "pr_opened", "gate_checked"].includes(previousProgress.stage)
+          ? "reviewing"
+          : "fixing";
       await saveState(
         stateStore,
         logger,
@@ -89,20 +157,47 @@ export async function runNightShift(config: CrewConfig): Promise<string> {
         issue.key
       );
 
-      let branch: string | undefined;
+      let branch = previousProgress?.branch;
+      let outcome: IssueOutcome;
+      const checkpoint: IssueCheckpoint = (progress) =>
+        checkpointIssueProgress(
+          stateStore,
+          logger,
+          directory,
+          state,
+          issue.key,
+          progress
+        );
+
       try {
-        await logger.step(
+        outcome = await logger.step(
           "crew.process-issue",
           "crew",
           issue.key,
           async () => {
-            await logger.step(
-              "omega.handoff.scout-to-fixer",
-              "scout",
-              issue.key,
-              () => handoff(app, "scout", "fixer", issue)
+            if (!previousProgress) {
+              await logger.step(
+                "omega.handoff.scout-to-fixer",
+                "scout",
+                issue.key,
+                () => services.handoff("scout", "fixer", issue)
+              );
+            } else {
+              await logger.skip(
+                "omega.handoff.scout-to-fixer",
+                "scout",
+                issue.key,
+                "Issue progress exists; resuming the existing fixer work."
+              );
+            }
+
+            const fixed = await services.fix(
+              issue,
+              directory,
+              state.runId,
+              state.progressByIssue[issue.key],
+              checkpoint
             );
-            const fixed = await fixIssue(config, issue, directory, logger);
             branch = fixed.branch;
 
             state.phase = "reviewing";
@@ -114,25 +209,50 @@ export async function runNightShift(config: CrewConfig): Promise<string> {
               "crew.save-reviewer-checkpoint",
               issue.key
             );
-            await logger.step(
-              "omega.handoff.fixer-to-reviewer",
-              "fixer",
-              issue.key,
-              () =>
-                handoff(app, "fixer", "reviewer", {
-                  issueKey: issue.key,
-                  ...fixed
-                })
-            );
-            state.outcomes.push(
-              await reviewer.review(issue, fixed.branch, fixed.commit, true)
+            if (
+              !state.progressByIssue[issue.key] ||
+              ["branch_created", "fixer_started", "tirion_finished", "committed", "pushed"].includes(
+                state.progressByIssue[issue.key].stage
+              )
+            ) {
+              await logger.step(
+                "omega.handoff.fixer-to-reviewer",
+                "fixer",
+                issue.key,
+                () =>
+                  services.handoff("fixer", "reviewer", {
+                    issueKey: issue.key,
+                    ...fixed
+                  })
+              );
+            } else {
+              await logger.skip(
+                "omega.handoff.fixer-to-reviewer",
+                "fixer",
+                issue.key,
+                "Reviewer progress exists; resuming review without repeating the handoff."
+              );
+            }
+            return services.review(
+              issue,
+              fixed,
+              state.progressByIssue[issue.key],
+              checkpoint
             );
           }
         );
       } catch (error) {
-        state.outcomes.push(failureOutcome(issue, error, branch));
+        outcome = failureOutcome(issue, error, branch);
       }
 
+      state.outcomes = state.outcomes.filter(
+        (existing) => existing.issue.key !== issue.key
+      );
+      state.outcomes.push(outcome);
+      const progress = state.progressByIssue[issue.key];
+      if (progress) {
+        state.progressByIssue[issue.key] = { ...progress, stage: "completed" };
+      }
       state.nextIssueIndex += 1;
       state.phase =
         state.nextIssueIndex < state.issues.length ? "fixing" : "reporting";
@@ -141,8 +261,14 @@ export async function runNightShift(config: CrewConfig): Promise<string> {
         logger,
         directory,
         state,
-        "crew.save-issue-result",
+        "checkpoint.issue-completed",
         issue.key
+      );
+      await logger.step(
+        "fixer.cleanup-workspace",
+        "fixer",
+        issue.key,
+        () => cleanupIssueWorkspace(directory, issue.key)
       );
     }
 
@@ -158,7 +284,7 @@ export async function runNightShift(config: CrewConfig): Promise<string> {
       `omega.handoff.${reporterFrom}-to-reporter`,
       reporterFrom,
       null,
-      () => handoff(app, reporterFrom, "reporter", state.outcomes)
+      () => services.handoff(reporterFrom, "reporter", state.outcomes)
     );
     await logger.step("reporter.write-morning-report", "reporter", null, () =>
       writeMorningReport(

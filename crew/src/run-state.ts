@@ -9,7 +9,13 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import type { CrewIssue, IssueOutcome, RunState } from "./types.js";
+import type {
+  CrewIssue,
+  IssueOutcome,
+  IssueProgress,
+  IssueStage,
+  RunState
+} from "./types.js";
 
 export interface StepLog {
   timestamp: string;
@@ -52,6 +58,47 @@ function isOutcome(value: unknown): value is IssueOutcome {
   );
 }
 
+function isIssueProgress(value: unknown): value is IssueProgress {
+  return (
+    isRecord(value) &&
+    (value.stage === "branch_created" ||
+      value.stage === "fixer_started" ||
+      value.stage === "tirion_finished" ||
+      value.stage === "committed" ||
+      value.stage === "pushed" ||
+      value.stage === "pr_opened" ||
+      value.stage === "gate_checked" ||
+      value.stage === "completed") &&
+    typeof value.branch === "string" &&
+    (value.commit === undefined || typeof value.commit === "string") &&
+    (value.pullRequestNumber === undefined ||
+      (typeof value.pullRequestNumber === "number" &&
+        Number.isInteger(value.pullRequestNumber))) &&
+    (value.pullRequestUrl === undefined || typeof value.pullRequestUrl === "string") &&
+    (value.qualityGate === undefined ||
+      value.qualityGate === "OK" ||
+      value.qualityGate === "ERROR" ||
+      value.qualityGate === "WARN" ||
+      value.qualityGate === "NONE" ||
+      value.qualityGate === "TIMEOUT")
+  );
+}
+
+function parseProgressMap(value: unknown): Record<string, IssueProgress> {
+  if (value === undefined) return {};
+  if (!isRecord(value)) {
+    throw new Error("Run state issue checkpoints are malformed; refusing to resume it.");
+  }
+  const progressByIssue: Record<string, IssueProgress> = {};
+  for (const [issueKey, progress] of Object.entries(value)) {
+    if (!isIssueProgress(progress)) {
+      throw new Error("Run state issue checkpoints are malformed; refusing to resume it.");
+    }
+    progressByIssue[issueKey] = progress;
+  }
+  return progressByIssue;
+}
+
 function parseState(value: unknown): RunState {
   if (
     !isRecord(value) ||
@@ -81,7 +128,67 @@ function parseState(value: unknown): RunState {
     phase: value.phase,
     nextIssueIndex: value.nextIssueIndex,
     issues: value.issues,
-    outcomes: value.outcomes
+    outcomes: value.outcomes,
+    progressByIssue: parseProgressMap(value.progressByIssue)
+  };
+}
+
+const ISSUE_STAGE_ORDER: Record<IssueStage, number> = {
+  branch_created: 1,
+  fixer_started: 2,
+  tirion_finished: 3,
+  committed: 4,
+  pushed: 5,
+  pr_opened: 6,
+  gate_checked: 7,
+  completed: 8
+};
+
+export async function checkpointIssueProgress(
+  store: RunStateStore,
+  logger: RunLogger,
+  directory: string,
+  state: RunState,
+  issueKey: string,
+  progress: IssueProgress
+): Promise<void> {
+  if (!state.issues.some((issue) => issue.key === issueKey)) {
+    throw new Error(`Cannot checkpoint unknown SonarQube issue ${issueKey}.`);
+  }
+  const previous = state.progressByIssue[issueKey];
+  if (previous && ISSUE_STAGE_ORDER[progress.stage] < ISSUE_STAGE_ORDER[previous.stage]) {
+    throw new Error(`Issue ${issueKey} checkpoint cannot move backwards.`);
+  }
+  state.progressByIssue[issueKey] = { ...previous, ...progress };
+  await logger.step(
+    `checkpoint.${progress.stage}`,
+    "crew",
+    issueKey,
+    () => store.save(directory, state)
+  );
+}
+
+export function nextResumeStep(state: RunState): {
+  step: number;
+  issueKey: string | null;
+} {
+  const issue = state.issues[state.nextIssueIndex];
+  if (state.phase === "scouting") return { step: 1, issueKey: null };
+  if (!issue) return { step: 9, issueKey: null };
+  const stage = state.progressByIssue[issue.key]?.stage;
+  const nextStep: Record<IssueStage, number> = {
+    branch_created: 3,
+    fixer_started: 4,
+    tirion_finished: 5,
+    committed: 6,
+    pushed: 7,
+    pr_opened: 8,
+    gate_checked: 9,
+    completed: 9
+  };
+  return {
+    step: stage ? nextStep[stage] : 2,
+    issueKey: issue.key
   };
 }
 
@@ -92,7 +199,11 @@ export class RunStateStore {
     this.root = root;
   }
 
-  async openLatestOrCreate(): Promise<{ directory: string; state: RunState }> {
+  async openLatestOrCreate(): Promise<{
+    directory: string;
+    state: RunState;
+    resumed: boolean;
+  }> {
     await mkdir(this.root, { recursive: true });
     const entries = (await readdir(this.root, { withFileTypes: true }))
       .filter((entry) => entry.isDirectory())
@@ -108,7 +219,7 @@ export class RunStateStore {
           const resumed: RunState = { ...state, status: "running" };
           const directory = join(this.root, entry);
           await this.save(directory, resumed);
-          return { directory, state: resumed };
+          return { directory, state: resumed, resumed: true };
         }
       } catch (error) {
         if (isRecord(error) && error.code === "ENOENT") continue;
@@ -127,10 +238,11 @@ export class RunStateStore {
       phase: "scouting",
       nextIssueIndex: 0,
       issues: [],
-      outcomes: []
+      outcomes: [],
+      progressByIssue: {}
     };
     await this.save(directory, state);
-    return { directory, state };
+    return { directory, state, resumed: false };
   }
 
   async save(directory: string, state: RunState): Promise<void> {

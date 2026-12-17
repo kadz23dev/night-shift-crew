@@ -22,6 +22,27 @@ export interface IssueOutcome {
   pullRequestUrl?: string;
 }
 
+export type IssueStage =
+  | "branch_created"
+  | "fixer_started"
+  | "tirion_finished"
+  | "committed"
+  | "pushed"
+  | "pr_opened"
+  | "gate_checked"
+  | "completed";
+
+export interface IssueProgress {
+  stage: IssueStage;
+  branch: string;
+  commit?: string;
+  pullRequestNumber?: number;
+  pullRequestUrl?: string;
+  qualityGate?: "OK" | "ERROR" | "WARN" | "NONE" | "TIMEOUT";
+}
+
+export type IssueCheckpoint = (progress: IssueProgress) => Promise<void>;
+
 export interface RunState {
   runId: string;
   startedAt: string;
@@ -30,6 +51,7 @@ export interface RunState {
   nextIssueIndex: number;
   issues: CrewIssue[];
   outcomes: IssueOutcome[];
+  progressByIssue: Record<string, IssueProgress>;
 }
 
 export interface CrewConfig {
