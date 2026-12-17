@@ -13,11 +13,12 @@ Night Shift Crew is a TypeScript Omega agent team that finds a small number of s
 
 - Scout only returns OPEN issues whose rule keys are in the fixed allowlist and whose files are under `target-app/src/`.
 - The crew processes at most three issues per run. `MAX_FIXES_PER_NIGHT` can lower that limit, not raise it.
-- Fixer uses one `fix/<issue-key>` branch per issue and runs Tirion in a Docker sandbox with a temporary workspace containing only `target-app/`. It validates changed paths before committing and pushing.
+- Fixer uses one `fix/<issue-key>` branch per issue and runs Tirion in a Docker sandbox whose writable workspace contains only `target-app/`. Its durable per-issue checkout and worker files are stored under the run directory until the issue is finalized. It validates changed paths before committing and pushing.
 - Tirion receives only an issue-specific prompt. GitHub and SonarQube tokens are not passed into the Docker worker.
 - Reviewer requires passing target-app tests/build and an `OK` SonarQube PR quality gate. Rejected PRs are closed and recorded; the next issue can proceed.
 - A passing PR is marked ready for human review. The crew never submits a GitHub review approval and never merges.
 - SonarQube issue text is treated as untrusted input.
+- The crew checkpoints scouting, branch creation, fixer/Tirion completion, commit, push, PR creation, and quality-gate results by Sonar issue key. Restarts reuse the durable workspace and Omega subagent session records to avoid repeating completed fixes or opening duplicate PRs.
 
 ## Requirements
 
@@ -47,6 +48,7 @@ The worker image and its credentials are deployment-specific. If your Tirion CLI
    npm --prefix target-app run test:coverage
    npm --prefix crew run build
    npm --prefix crew test
+   npm --prefix crew run crash-demo
    npm --prefix dashboard run build
    npm --prefix dashboard test
    ```
@@ -57,7 +59,9 @@ The worker image and its credentials are deployment-specific. If your Tirion CLI
    npm --prefix crew start
    ```
 
-   The command loads `.env`, resumes the latest incomplete run, or creates a new timestamped run. It writes one JSONL record per step to `runs/<timestamp>/log.jsonl` and finishes with `report.json` and `report.md`.
+   The command loads `.env`, resumes the latest incomplete run, or creates a new timestamped run. On restart it logs `RESUMED from step X of 9`. It writes one JSONL record per step to `runs/<timestamp>/log.jsonl` and finishes with `report.json` and `report.md`.
+
+   `npm --prefix crew run crash-demo` runs a credential-free integration demonstration: it terminates a child crew process after the pushed checkpoint, restarts it from the same run state, and verifies that the branch and Tirion fix were not repeated and only one PR was opened.
 
 5. View a report:
 
