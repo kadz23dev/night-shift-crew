@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
 import { test } from "node:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { branchNameForIssue, assertOnlyTargetAppPaths, buildTirionPrompt } from "../src/fixer.js";
 import { loadConfig } from "../src/config.js";
+import { GitHubClient } from "../src/github.js";
+import { nextCycleDeadline, CYCLE_INTERVAL_MS } from "../src/night-shift.js";
 import { pollQualityGate } from "../src/reviewer.js";
+import { RunStateStore } from "../src/run-state.js";
+import { retryWithBackoff } from "../src/retry.js";
 import { ALLOWED_RULES, fetchSafeIssues, SonarHttpError } from "../src/sonar.js";
 import type { CrewConfig } from "../src/types.js";
 
@@ -137,4 +144,116 @@ test("reviewer waits for a pending gate and accepts only OK", async () => {
     readGate: async () => "ERROR"
   });
   assert.equal(failedGate, "ERROR");
+});
+
+test("Sonar scout retries rate-limited issue searches with a logged backoff", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  const retries: Array<{ attempt: number; delayMs: number }> = [];
+  globalThis.fetch = async () => {
+    requests += 1;
+    if (requests === 1) {
+      return Response.json({}, { status: 429, headers: { "Retry-After": "0" } });
+    }
+    return Response.json({
+      issues: [],
+      paging: { total: 0, pageIndex: 1, pageSize: 100 }
+    });
+  };
+
+  try {
+    const issues = await fetchSafeIssues(
+      config.sonarHostUrl,
+      config.sonarToken,
+      config.sonarProjectKey,
+      undefined,
+      ({ attempt, delayMs }) => {
+        retries.push({ attempt, delayMs });
+      }
+    );
+    assert.deepEqual(issues, []);
+    assert.equal(requests, 2);
+    assert.deepEqual(retries, [{ attempt: 2, delayMs: 1_000 }]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("GitHub retries rate-limited GET requests without changing the request", async () => {
+  const originalFetch = globalThis.fetch;
+  let requests = 0;
+  let requestUrl = "";
+  const retries: number[] = [];
+  globalThis.fetch = async (input) => {
+    requests += 1;
+    requestUrl = String(input);
+    if (requests === 1) {
+      return Response.json({}, { status: 429, headers: { "Retry-After": "0" } });
+    }
+    return Response.json([]);
+  };
+
+  try {
+    const client = new GitHubClient(config, ({ attempt }) => {
+      retries.push(attempt);
+    });
+    const pull = await client.findPullRequest("fix/APP-1");
+    assert.equal(pull, undefined);
+    assert.equal(requests, 2);
+    assert.deepEqual(retries, [2]);
+    assert.match(requestUrl, /head=example%3Afix%2FAPP-1/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("scheduled cycle slots remain 20 minutes apart", () => {
+  assert.equal(nextCycleDeadline(0), CYCLE_INTERVAL_MS);
+  assert.equal(nextCycleDeadline(CYCLE_INTERVAL_MS), CYCLE_INTERVAL_MS * 2);
+});
+
+test("scheduled epoch retries reuse a completed cycle state", async () => {
+  const root = await mkdtemp(join(tmpdir(), "night-shift-epoch-test-"));
+  try {
+    const store = new RunStateStore(join(root, "runs"));
+    const initial = await store.openLatestOrCreate("epoch-one");
+    initial.state.status = "completed";
+    initial.state.phase = "completed";
+    await store.save(initial.directory, initial.state);
+
+    const retry = await store.openLatestOrCreate("epoch-one");
+    assert.equal(retry.directory, initial.directory);
+    assert.equal(retry.alreadyCompleted, true);
+
+    const next = await store.openLatestOrCreate("epoch-two");
+    assert.notEqual(next.directory, initial.directory);
+    assert.deepEqual(next.state.scheduleEpochIds, ["epoch-two"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("backoff retries only the configured timeout failure", async () => {
+  class TirionTimeout extends Error {}
+  let attempts = 0;
+  const retryDelays: number[] = [];
+  const result = await retryWithBackoff(
+    async () => {
+      attempts += 1;
+      if (attempts < 3) throw new TirionTimeout("Tirion timed out.");
+      return "fixed";
+    },
+    {
+      attempts: 3,
+      baseDelayMs: 2,
+      maxDelayMs: 10,
+      shouldRetry: (error) => error instanceof TirionTimeout,
+      onRetry: ({ delayMs }) => {
+        retryDelays.push(delayMs);
+      }
+    }
+  );
+  assert.equal(result, "fixed");
+  assert.equal(attempts, 3);
+  assert.deepEqual(retryDelays, [2, 4]);
 });

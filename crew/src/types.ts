@@ -52,6 +52,7 @@ export interface RunState {
   issues: CrewIssue[];
   outcomes: IssueOutcome[];
   progressByIssue: Record<string, IssueProgress>;
+  scheduleEpochIds: string[];
 }
 
 export interface CrewConfig {

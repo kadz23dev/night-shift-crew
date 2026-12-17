@@ -4,6 +4,7 @@ import {
   SonarHttpError,
   type QualityGate
 } from "./sonar.js";
+import type { RetryObserver } from "./retry.js";
 import { RunLogger } from "./run-state.js";
 import type {
   CrewConfig,
@@ -29,14 +30,26 @@ export async function pollQualityGate(
     timeoutMs?: number;
     pollIntervalMs?: number;
     readGate?: typeof getPullRequestQualityGate;
+    onRetry?: RetryObserver;
   } = {}
 ): Promise<GateResult> {
   const timeoutMs = options.timeoutMs ?? GATE_TIMEOUT_MS;
   const pollIntervalMs = options.pollIntervalMs ?? GATE_POLL_INTERVAL_MS;
-  const readGate = options.readGate ?? getPullRequestQualityGate;
+  const readGate =
+    options.readGate ??
+    ((hostUrl, token, projectKey, pullRequest, signal) =>
+      getPullRequestQualityGate(
+        hostUrl,
+        token,
+        projectKey,
+        pullRequest,
+        signal,
+        options.onRetry
+      ));
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
+    let waitMs = pollIntervalMs;
     try {
       const status = await readGate(
         config.sonarHostUrl,
@@ -49,12 +62,16 @@ export async function pollQualityGate(
         return status;
       }
     } catch (error) {
-      if (!(error instanceof SonarHttpError) || (error.status !== 404 && error.status !== 503)) {
+      if (
+        !(error instanceof SonarHttpError) ||
+        ![404, 408, 429, 500, 502, 503, 504].includes(error.status)
+      ) {
         throw error;
       }
+      waitMs = Math.max(waitMs, error.retryAfterMs ?? 0);
     }
 
-    await delay(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
+    await delay(Math.min(waitMs, Math.max(0, deadline - Date.now())));
   }
   return "TIMEOUT";
 }
@@ -63,7 +80,8 @@ export class Reviewer {
   constructor(
     private readonly config: CrewConfig,
     private readonly github: GitHubClient,
-    private readonly logger: RunLogger
+    private readonly logger: RunLogger,
+    private readonly onRetry?: RetryObserver
   ) {}
 
   async review(
@@ -126,7 +144,10 @@ export class Reviewer {
           "reviewer.wait-quality-gate",
           "reviewer",
           issue.key,
-          () => pollQualityGate(this.config, pull.number)
+          () =>
+            pollQualityGate(this.config, pull.number, {
+              onRetry: this.onRetry
+            })
         );
       } catch (error) {
         const reason =

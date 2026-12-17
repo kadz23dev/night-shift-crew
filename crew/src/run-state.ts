@@ -99,6 +99,21 @@ function parseProgressMap(value: unknown): Record<string, IssueProgress> {
   return progressByIssue;
 }
 
+function parseScheduleEpochIds(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new Error("Run state schedule epoch IDs are malformed; refusing to resume it.");
+  }
+  const epochIds: string[] = [];
+  for (const epochId of value) {
+    if (typeof epochId !== "string") {
+      throw new Error("Run state schedule epoch IDs are malformed; refusing to resume it.");
+    }
+    epochIds.push(epochId);
+  }
+  return epochIds;
+}
+
 function parseState(value: unknown): RunState {
   if (
     !isRecord(value) ||
@@ -129,7 +144,8 @@ function parseState(value: unknown): RunState {
     nextIssueIndex: value.nextIssueIndex,
     issues: value.issues,
     outcomes: value.outcomes,
-    progressByIssue: parseProgressMap(value.progressByIssue)
+    progressByIssue: parseProgressMap(value.progressByIssue),
+    scheduleEpochIds: parseScheduleEpochIds(value.scheduleEpochIds)
   };
 }
 
@@ -199,10 +215,11 @@ export class RunStateStore {
     this.root = root;
   }
 
-  async openLatestOrCreate(): Promise<{
+  async openLatestOrCreate(scheduleEpochId?: string): Promise<{
     directory: string;
     state: RunState;
     resumed: boolean;
+    alreadyCompleted: boolean;
   }> {
     await mkdir(this.root, { recursive: true });
     const entries = (await readdir(this.root, { withFileTypes: true }))
@@ -211,20 +228,61 @@ export class RunStateStore {
       .sort()
       .reverse();
 
+    let latestIncomplete: { directory: string; state: RunState } | undefined;
+    let matchingEpoch: { directory: string; state: RunState } | undefined;
     for (const entry of entries) {
       const statePath = join(this.root, entry, "state.json");
       try {
         const state = parseState(JSON.parse(await readFile(statePath, "utf8")));
-        if (state.status !== "completed") {
-          const resumed: RunState = { ...state, status: "running" };
-          const directory = join(this.root, entry);
-          await this.save(directory, resumed);
-          return { directory, state: resumed, resumed: true };
+        const directory = join(this.root, entry);
+        if (scheduleEpochId && state.scheduleEpochIds.includes(scheduleEpochId)) {
+          matchingEpoch = { directory, state };
+          break;
+        }
+        if (state.status !== "completed" && !latestIncomplete) {
+          latestIncomplete = { directory, state };
         }
       } catch (error) {
         if (isRecord(error) && error.code === "ENOENT") continue;
         throw error;
       }
+    }
+
+    if (matchingEpoch) {
+      if (matchingEpoch.state.status === "completed") {
+        return {
+          ...matchingEpoch,
+          resumed: false,
+          alreadyCompleted: true
+        };
+      }
+      const resumed: RunState = { ...matchingEpoch.state, status: "running" };
+      await this.save(matchingEpoch.directory, resumed);
+      return {
+        directory: matchingEpoch.directory,
+        state: resumed,
+        resumed: true,
+        alreadyCompleted: false
+      };
+    }
+
+    if (latestIncomplete) {
+      const scheduleEpochIds =
+        scheduleEpochId && !latestIncomplete.state.scheduleEpochIds.includes(scheduleEpochId)
+          ? [...latestIncomplete.state.scheduleEpochIds, scheduleEpochId]
+          : latestIncomplete.state.scheduleEpochIds;
+      const resumed: RunState = {
+        ...latestIncomplete.state,
+        status: "running",
+        scheduleEpochIds
+      };
+      await this.save(latestIncomplete.directory, resumed);
+      return {
+        directory: latestIncomplete.directory,
+        state: resumed,
+        resumed: true,
+        alreadyCompleted: false
+      };
     }
 
     const now = new Date();
@@ -239,10 +297,11 @@ export class RunStateStore {
       nextIssueIndex: 0,
       issues: [],
       outcomes: [],
-      progressByIssue: {}
+      progressByIssue: {},
+      scheduleEpochIds: scheduleEpochId ? [scheduleEpochId] : []
     };
     await this.save(directory, state);
-    return { directory, state, resumed: false };
+    return { directory, state, resumed: false, alreadyCompleted: false };
   }
 
   async save(directory: string, state: RunState): Promise<void> {

@@ -1,4 +1,10 @@
 import { posix } from "node:path";
+import {
+  isRetryableApiError,
+  parseRetryAfter,
+  retryWithBackoff,
+  type RetryObserver
+} from "./retry.js";
 import type { CrewIssue } from "./types.js";
 
 export const ALLOWED_RULES = [
@@ -53,7 +59,8 @@ interface SonarSearchPage {
 export class SonarHttpError extends Error {
   constructor(
     message: string,
-    readonly status: number
+    readonly status: number,
+    readonly retryAfterMs?: number
   ) {
     super(message);
     this.name = "SonarHttpError";
@@ -162,7 +169,8 @@ export async function fetchSafeIssues(
   hostUrl: string,
   token: string,
   projectKey: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onRetry?: RetryObserver
 ): Promise<CrewIssue[]> {
   const pageSize = 100;
   const allIssues: SonarIssue[] = [];
@@ -182,18 +190,33 @@ export async function fetchSafeIssues(
       asc: "true"
     }).toString();
 
-    const response = await fetch(url, {
-      headers: { Authorization: authorization },
-      signal: signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(20_000)])
-        : AbortSignal.timeout(20_000)
-    });
-    if (!response.ok) {
-      throw new SonarHttpError(
-        `SonarQube issue search failed with HTTP ${response.status}.`,
-        response.status
-      );
-    }
+    const response = await retryWithBackoff(
+      async () => {
+        const result = await fetch(url, {
+          headers: { Authorization: authorization },
+          signal: signal
+            ? AbortSignal.any([signal, AbortSignal.timeout(20_000)])
+            : AbortSignal.timeout(20_000)
+        });
+        if (!result.ok) {
+          throw new SonarHttpError(
+            `SonarQube issue search failed with HTTP ${result.status}.`,
+            result.status,
+            parseRetryAfter(result.headers.get("retry-after"))
+          );
+        }
+        return result;
+      },
+      {
+        attempts: 5,
+        baseDelayMs: 1_000,
+        maxDelayMs: 30_000,
+        shouldRetry: isRetryableApiError,
+        retryAfterMs: (error) =>
+          error instanceof SonarHttpError ? error.retryAfterMs : undefined,
+        onRetry
+      }
+    );
 
     const page = parseProjectPage(await response.json(), projectKey);
     allIssues.push(...page.issues);
@@ -214,25 +237,41 @@ export async function getPullRequestQualityGate(
   token: string,
   projectKey: string,
   pullRequest: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onRetry?: RetryObserver
 ): Promise<QualityGate> {
   const url = new URL("/api/qualitygates/project_status", hostUrl);
   url.search = new URLSearchParams({
     projectKey,
     pullRequest: String(pullRequest)
   }).toString();
-  const response = await fetch(url, {
-    headers: { Authorization: `Basic ${Buffer.from(`${token}:`).toString("base64")}` },
-    signal: signal
-      ? AbortSignal.any([signal, AbortSignal.timeout(20_000)])
-      : AbortSignal.timeout(20_000)
-  });
-  if (!response.ok) {
-    throw new SonarHttpError(
-      `SonarQube quality gate request failed with HTTP ${response.status}.`,
-      response.status
-    );
-  }
+  const response = await retryWithBackoff(
+    async () => {
+      const result = await fetch(url, {
+        headers: { Authorization: `Basic ${Buffer.from(`${token}:`).toString("base64")}` },
+        signal: signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(20_000)])
+          : AbortSignal.timeout(20_000)
+      });
+      if (!result.ok) {
+        throw new SonarHttpError(
+          `SonarQube quality gate request failed with HTTP ${result.status}.`,
+          result.status,
+          parseRetryAfter(result.headers.get("retry-after"))
+        );
+      }
+      return result;
+    },
+    {
+      attempts: 5,
+      baseDelayMs: 1_000,
+      maxDelayMs: 30_000,
+      shouldRetry: isRetryableApiError,
+      retryAfterMs: (error) =>
+        error instanceof SonarHttpError ? error.retryAfterMs : undefined,
+      onRetry
+    }
+  );
   const body: unknown = await response.json();
   if (!isRecord(body) || !isRecord(body.projectStatus)) {
     throw new Error("SonarQube returned an invalid quality gate response.");

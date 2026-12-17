@@ -11,6 +11,7 @@
     "test": "node --import tsx --test tests/*.test.ts && npm run test:crash",
     "test:crash": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand tests/crash-demo.test.js",
     "crash-demo": "node --import tsx scripts/crash-demo.ts",
+    "night-shift": "node --env-file-if-exists=../.env --import tsx src/night-shift-cli.ts",
     "start": "node --env-file-if-exists=../.env --import tsx src/main.ts"
   },
   "dependencies": {

@@ -4,6 +4,7 @@ import { createCrewApp, handoff } from "./handoffs.js";
 import { cleanupIssueWorkspace, fixIssue, type FixResult } from "./fixer.js";
 import { GitHubClient } from "./github.js";
 import { Reviewer } from "./reviewer.js";
+import { formatRetryNotice, type RetryObserver } from "./retry.js";
 import { RunLogger, RunStateStore, checkpointIssueProgress, nextResumeStep } from "./run-state.js";
 import { writeMorningReport } from "./reporter.js";
 import { fetchSafeIssues } from "./sonar.js";
@@ -17,6 +18,23 @@ import type {
 } from "./types.js";
 
 type CrewAgent = "scout" | "fixer" | "reviewer" | "reporter";
+
+function logRetries(
+  logger: RunLogger,
+  agent: CrewAgent,
+  stepId: string
+): RetryObserver {
+  return (notice) =>
+    logger.record({
+      timestamp: new Date().toISOString(),
+      stepId,
+      agent,
+      issueKey: null,
+      status: "succeeded",
+      durationMs: 0,
+      reason: formatRetryNotice(notice)
+    });
+}
 
 export interface CycleServices {
   scout(): Promise<CrewIssue[]>;
@@ -40,16 +58,26 @@ async function createLiveServices(
   config: CrewConfig,
   logger: RunLogger
 ): Promise<CycleServices> {
-  const github = new GitHubClient(config);
+  const github = new GitHubClient(
+    config,
+    logRetries(logger, "reviewer", "reviewer.github-api-retry")
+  );
   const app = createCrewApp(createProviderFromModel(config.omegaModel));
-  const reviewer = new Reviewer(config, github, logger);
+  const reviewer = new Reviewer(
+    config,
+    github,
+    logger,
+    logRetries(logger, "reviewer", "reviewer.sonar-api-retry")
+  );
 
   return {
     scout: () =>
       fetchSafeIssues(
         config.sonarHostUrl,
         config.sonarToken,
-        config.sonarProjectKey
+        config.sonarProjectKey,
+        undefined,
+        logRetries(logger, "scout", "scout.sonar-api-retry")
       ),
     handoff: (from, to, context) => handoff(app, from, to, context),
     fix: (issue, runDirectory, runId, progress, checkpoint) =>
@@ -92,11 +120,25 @@ function failureOutcome(
 
 export async function runNightShift(
   config: CrewConfig,
-  providedServices?: CycleServices
+  providedServices?: CycleServices,
+  scheduleEpochId?: string
 ): Promise<string> {
   const stateStore = new RunStateStore(join(config.root, "runs"));
-  const { directory, state, resumed } = await stateStore.openLatestOrCreate();
+  const { directory, state, resumed, alreadyCompleted } =
+    await stateStore.openLatestOrCreate(scheduleEpochId);
   const logger = new RunLogger(directory);
+  if (alreadyCompleted) {
+    await logger.record({
+      timestamp: new Date().toISOString(),
+      stepId: "cycle.schedule-epoch-already-completed",
+      agent: "crew",
+      issueKey: null,
+      status: "skipped",
+      durationMs: 0,
+      reason: `Scheduled epoch ${scheduleEpochId} already has a completed cycle.`
+    });
+    return directory;
+  }
 
   try {
     if (resumed) {

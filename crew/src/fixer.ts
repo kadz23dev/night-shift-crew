@@ -17,6 +17,7 @@ import type {
   IssueProgress
 } from "./types.js";
 import { RunLogger } from "./run-state.js";
+import { formatRetryNotice, retryWithBackoff } from "./retry.js";
 import { isAllowedRule } from "./sonar.js";
 
 const execFileAsync = promisify(execFile);
@@ -185,7 +186,8 @@ async function runTirion(
   sandbox: DockerSandbox,
   issue: CrewIssue,
   sessionStorePath: string,
-  runId: string
+  runId: string,
+  logger: RunLogger
 ): Promise<void> {
   const prompt = buildTirionPrompt(issue);
   const profile = createShellSubagentProfile({
@@ -196,28 +198,66 @@ async function runTirion(
     timeoutMs: TIRION_TIMEOUT_MS,
     description: "Fix one allowlisted SonarQube issue under target-app only."
   });
-  const supervisor = new SubagentSupervisor({
-    store: new FileSubagentSessionStore(sessionStorePath),
-    maxConcurrent: 1
-  });
-
-  try {
-    const started = await supervisor.start({
-      task: prompt,
-      profile,
-      sandbox,
-      timeoutMs: TIRION_TIMEOUT_MS,
-      traceValueFree: true,
-      metadata: { runId, issueKey: issue.key }
-    });
-    const finished = await supervisor.wait(started.id);
-    if (finished.status !== "succeeded" || finished.result?.exitCode !== 0) {
-      throw new Error(
-        `Tirion did not complete successfully (${finished.status}, exit ${finished.result?.exitCode ?? "unknown"}).`
-      );
+  await retryWithBackoff(
+    async () => {
+      const supervisor = new SubagentSupervisor({
+        store: new FileSubagentSessionStore(sessionStorePath),
+        maxConcurrent: 1
+      });
+      try {
+        await logger.step(
+          "fixer.tirion.attempt",
+          "fixer",
+          issue.key,
+          async () => {
+            const started = await supervisor.start({
+              task: prompt,
+              profile,
+              sandbox,
+              timeoutMs: TIRION_TIMEOUT_MS,
+              traceValueFree: true,
+              metadata: { runId, issueKey: issue.key }
+            });
+            const finished = await supervisor.wait(started.id);
+            if (finished.result?.timedOut) {
+              throw new TirionTimeoutError(
+                `Tirion exceeded its ${TIRION_TIMEOUT_MS}ms timeout.`
+              );
+            }
+            if (finished.status !== "succeeded" || finished.result?.exitCode !== 0) {
+              throw new Error(
+                `Tirion did not complete successfully (${finished.status}, exit ${finished.result?.exitCode ?? "unknown"}).`
+              );
+            }
+          }
+        );
+      } finally {
+        supervisor.dispose();
+      }
+    },
+    {
+      attempts: 3,
+      baseDelayMs: 10_000,
+      maxDelayMs: 60_000,
+      shouldRetry: (error) => error instanceof TirionTimeoutError,
+      onRetry: (notice) =>
+        logger.record({
+          timestamp: new Date().toISOString(),
+          stepId: "fixer.tirion.timeout-retry",
+          agent: "fixer",
+          issueKey: issue.key,
+          status: "succeeded",
+          durationMs: 0,
+          reason: formatRetryNotice(notice)
+        })
     }
-  } finally {
-    supervisor.dispose();
+  );
+}
+
+class TirionTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TirionTimeoutError";
   }
 }
 
@@ -385,7 +425,8 @@ export async function fixIssue(
         ),
         issue,
         sessionStorePath,
-        runId
+        runId,
+        logger
       );
     });
     await checkpoint({ stage: "tirion_finished", branch });

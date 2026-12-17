@@ -19,6 +19,8 @@ Night Shift Crew is a TypeScript Omega agent team that finds a small number of s
 - A passing PR is marked ready for human review. The crew never submits a GitHub review approval and never merges.
 - SonarQube issue text is treated as untrusted input.
 - The crew checkpoints scouting, branch creation, fixer/Tirion completion, commit, push, PR creation, and quality-gate results by Sonar issue key. Restarts reuse the durable workspace and Omega subagent session records to avoid repeating completed fixes or opening duplicate PRs.
+- `night-shift` uses Omega's durable-task interval schedule and SQLite run store, starting immediately and scheduling another cycle every 20 minutes for at least eight hours. Each new cycle scouts for OPEN allowlisted issues; an incomplete cycle resumes from its checkpoint. When no safe issues remain, the crew waits for the next Scout cycle. GitHub/Sonar rate limits and Tirion timeouts use retries with exponential backoff and server-provided rate-limit delays, while a failed cycle is logged and the schedule continues.
+- A date-level `runs/<date>/log.jsonl` receives a scheduler heartbeat every five minutes. `runs/<date>/summary.json` records the schedule's start/end timestamps, cycle totals, and status.
 
 ## Requirements
 
@@ -63,7 +65,15 @@ The worker image and its credentials are deployment-specific. If your Tirion CLI
 
    `npm --prefix crew run crash-demo` runs a credential-free integration demonstration: it terminates a child crew process after the pushed checkpoint, restarts it from the same run state, and verifies that the branch and Tirion fix were not repeated and only one PR was opened.
 
-5. View a report:
+5. Run the unattended schedule:
+
+   ```powershell
+   npm --prefix crew run night-shift
+   ```
+
+   This starts immediately, then runs at 20-minute intervals for a minimum of eight hours. It waits between cycles, including when Scout finds no safe issues, and writes the date-level heartbeat log and `summary.json` under `runs/<date>/`.
+
+6. View a report:
 
    ```powershell
    npm --prefix dashboard run dev
