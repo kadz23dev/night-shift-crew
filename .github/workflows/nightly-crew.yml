@@ -1,0 +1,45 @@
+name: Night Shift Crew
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: night-shift-crew
+  cancel-in-progress: false
+jobs:
+  overnight-fixes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crew/package-lock.json
+      - name: Install crew dependencies
+        run: npm ci --prefix crew
+      - name: Run one safe overnight cycle
+        run: npm --prefix crew start
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PROJECT_KEY: ${{ secrets.SONAR_PROJECT_KEY }}
+          GITHUB_TOKEN: ${{ secrets.CREW_GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          TIRION_DOCKER_IMAGE: ${{ secrets.TIRION_DOCKER_IMAGE }}
+          TIRION_API_KEY: ${{ secrets.TIRION_API_KEY }}
+          MAX_FIXES_PER_NIGHT: "3"
+      - name: Upload cycle report and log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: night-shift-report-${{ github.run_id }}
+          path: |
+            runs/*/report.json
+            runs/*/report.md
+            runs/*/log.jsonl
+          if-no-files-found: warn
+          retention-days: 14

@@ -3,3 +3,10 @@
 target-app/node_modules/
 target-app/coverage/
 target-app/dist/
+crew/node_modules/
+crew/coverage/
+dashboard/node_modules/
+dashboard/dist/
+.omega/
+.worktrees/
+runs/
