@@ -1,0 +1,5 @@
+.env
+**/.env
+target-app/node_modules/
+target-app/coverage/
+target-app/dist/

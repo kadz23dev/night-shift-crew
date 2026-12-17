@@ -1,11 +1,13 @@
-name: SonarQube
+name: SonarQube Cloud
 on:
   push:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened]
+permissions:
+  contents: read
 jobs:
-  build:
+  analyze:
     name: Analyze
     runs-on: ubuntu-latest
     steps:
@@ -15,13 +17,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install and test
-        run: |
-          if [ -f target-app/package.json ]; then
-            cd target-app
-            npm ci || npm install
-            npm test -- --coverage || true
-          fi
+          cache: npm
+          cache-dependency-path: target-app/package-lock.json
+      - name: Install dependencies
+        run: npm ci --prefix target-app
+      - name: Build target app
+        run: npm --prefix target-app run build
+      - name: Test target app
+        run: npm --prefix target-app run test:coverage
       - name: SonarQube Scan
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
