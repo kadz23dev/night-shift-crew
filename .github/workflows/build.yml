@@ -18,13 +18,27 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: target-app/package-lock.json
+          cache-dependency-path: |
+            target-app/package-lock.json
+            crew/package-lock.json
+            dashboard/package-lock.json
       - name: Install dependencies
-        run: npm ci --prefix target-app
+        run: |
+          npm ci --prefix target-app
+          npm ci --prefix crew
+          npm ci --prefix dashboard
       - name: Build target app
         run: npm --prefix target-app run build
       - name: Test target app
         run: npm --prefix target-app run test:coverage
+      - name: Build crew
+        run: npm --prefix crew run build
+      - name: Test crew
+        run: npm --prefix crew test
+      - name: Build dashboard
+        run: npm --prefix dashboard run build
+      - name: Test dashboard
+        run: npm --prefix dashboard test
       - name: SonarQube Scan
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
